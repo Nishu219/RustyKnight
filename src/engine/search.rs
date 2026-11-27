@@ -9,7 +9,7 @@ use crate::engine::move_ordering::{
 };
 use crate::engine::transposition_table::{TranspositionTable, TTFlag};
 use crate::engine::worker::{SearchStats, Worker};
-use crate::engine::zobrist::{compute_zobrist_hash, compute_pawn_zobrist_hash, update_zobrist_hash, update_zobrist_hash_null_move, ZOBRIST_PIECES};
+use crate::engine::zobrist::{adjust_key50, compute_pawn_zobrist_hash, compute_zobrist_hash, ZOBRIST_PIECES};
 use chess::{BitBoard, Board, ChessMove, Color, MoveGen, Piece, Square};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -151,7 +151,7 @@ impl SearchState {
         phase = phase.clamp(0, 24);
 
         let new_board = board.make_move_new(mv);
-        let position_hash = update_zobrist_hash(board, &new_board, self.position_hash);
+        let position_hash = compute_zobrist_hash(&new_board);
 
         SearchState {
             board: new_board,
@@ -163,13 +163,12 @@ impl SearchState {
     }
 
     pub fn null_move(&self) -> Option<Self> {
-        let position_hash = update_zobrist_hash_null_move(&self.board, self.position_hash);
         self.board.null_move().map(|b| SearchState {
             board: b,
             psqt: self.psqt,
             phase: self.phase,
             pawn_hash: self.pawn_hash,
-            position_hash,
+            position_hash: compute_zobrist_hash(&b),
         })
     }
 }
@@ -336,7 +335,7 @@ fn negamax(
         }
     }
 
-    let board_hash = position_hash;
+    let board_hash = adjust_key50(position_hash, halfmove_clock);
     let (tt_score, tt_move) = tt.get_with_move(board_hash, depth, alpha, beta);
     let mut hash_move = tt_move;
     let mut tt_value = None;
@@ -1179,8 +1178,8 @@ pub fn iterative_deepening(
             } else {
                 best_score = score;
 
-                let board_hash = root_state.position_hash;
-                if let Some(mv) = tt.get_move(board_hash) {
+                let root_hash = root_state.position_hash;
+                if let Some(mv) = tt.get_move(adjust_key50(root_hash, halfmove_clock)) {
                     if board.legal(mv) {
                         best_move = Some(mv);
 
@@ -1188,7 +1187,7 @@ pub fn iterative_deepening(
                             // Extract PV
                             let mut pv = Vec::new();
                             let mut temp_board = *board;
-                            let mut temp_hash = board_hash;
+                            let mut temp_hash = root_hash;
                             let mut pv_hashes = Vec::with_capacity(depth.min(20));
                             let mut temp_clock = halfmove_clock;
 
@@ -1209,7 +1208,7 @@ pub fn iterative_deepening(
                                 }
                                 pv_hashes.push(h);
 
-                                if let Some(pv_move) = tt.get_move(h) {
+                                if let Some(pv_move) = tt.get_move(adjust_key50(h, temp_clock)) {
                                     if temp_board.legal(pv_move) {
                                         pv.push(pv_move);
                                         
@@ -1222,7 +1221,7 @@ pub fn iterative_deepening(
                                         }
 
                                         let next_board = temp_board.make_move_new(pv_move);
-                                        temp_hash = update_zobrist_hash(&temp_board, &next_board, temp_hash);
+                                        temp_hash = compute_zobrist_hash(&next_board);
                                         temp_board = next_board;
                                     } else {
                                         break;

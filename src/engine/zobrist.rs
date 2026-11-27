@@ -1,133 +1,86 @@
-use chess::{BitBoard, Board, Color, Piece};
-use lazy_static::lazy_static;
-use rand::Rng;
+use chess::{Board, Color, Piece};
 
-lazy_static! {
-    pub static ref ZOBRIST_PIECES: [[[u64; 64]; 2]; 6] = {
-        let mut rng = rand::thread_rng();
-        let mut arr = [[[0; 64]; 2]; 6];
-        for piece in 0..6 {
-            for color in 0..2 {
-                for square in 0..64 {
-                    arr[piece][color][square] = rng.gen::<u64>();
-                }
+/// Fixed PRNG seed (matching Stockfish's deterministic Zobrist seed) for reproducible keys.
+const ZOBRIST_SEED: u64 = 1070372;
+
+/// SplitMix64 mixing step used at compile time to generate Zobrist tables.
+#[inline(always)]
+const fn splitmix64_step(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+struct ZobristTables {
+    pieces: [[[u64; 64]; 2]; 6],
+    fifty: [u64; 32],
+}
+
+const fn generate_zobrist_tables() -> ZobristTables {
+    let mut state = ZOBRIST_SEED;
+    let mut pieces = [[[0u64; 64]; 2]; 6];
+    let mut piece = 0;
+    while piece < 6 {
+        let mut color = 0;
+        while color < 2 {
+            let mut square = 0;
+            while square < 64 {
+                let key = splitmix64_step(&mut state);
+                // Zero impossible pawn squares (White on rank 8, Black on rank 1)
+                // so promotion updates only need the promoted piece XOR.
+                let is_impossible_pawn = piece == 0
+                    && ((color == 0 && square >= 56) || (color == 1 && square < 8));
+                pieces[piece][color][square] = if is_impossible_pawn { 0 } else { key };
+                square += 1;
             }
+            color += 1;
         }
-        arr
-    };
-    pub static ref ZOBRIST_CASTLING: Vec<u64> = {
-        let mut rng = rand::thread_rng();
-        (0..16).map(|_| rng.gen::<u64>()).collect()
-    };
-    pub static ref ZOBRIST_EP: Vec<u64> = {
-        let mut rng = rand::thread_rng();
-        (0..8).map(|_| rng.gen::<u64>()).collect()
-    };
-    pub static ref ZOBRIST_TURN: u64 = rand::thread_rng().gen::<u64>();
-}
-
-/// Index into ZOBRIST_CASTLING for the castling rights currently held by `board`.
-/// Shared by both the from-scratch and the incremental hash computation so the two
-/// always agree on the encoding.
-#[inline]
-fn castling_rights_index(board: &Board) -> usize {
-    let white_castle = board.castle_rights(Color::White);
-    let black_castle = board.castle_rights(Color::Black);
-    (white_castle.has_kingside() as usize)
-        | ((white_castle.has_queenside() as usize) << 1)
-        | ((black_castle.has_kingside() as usize) << 2)
-        | ((black_castle.has_queenside() as usize) << 3)
-}
-
-/// Zobrist contribution of `board`'s en-passant file (0 if there isn't one).
-#[inline]
-fn en_passant_hash(board: &Board) -> u64 {
-    match board.en_passant() {
-        Some(ep_sq) => ZOBRIST_EP[ep_sq.get_file() as usize],
-        None => 0,
+        piece += 1;
     }
+
+    let mut fifty = [0u64; 32];
+    let mut k = 0;
+    while k < 32 {
+        fifty[k] = splitmix64_step(&mut state);
+        k += 1;
+    }
+
+    ZobristTables { pieces, fifty }
 }
 
-/// Computes the Zobrist hash of `board` from scratch by scanning every occupied square.
-/// Only needed when there's no previous hash to update incrementally from (e.g. setting up
-/// a brand-new search from a UCI `position` command). Hot search paths should use
-/// `update_zobrist_hash` / `SearchState::make_move` instead, which are much cheaper.
-pub fn compute_zobrist_hash(board: &Board) -> u64 {
-    let mut h = 0;
-    
-    let occupied_squares = board.color_combined(Color::White) | board.color_combined(Color::Black);
-    for square in occupied_squares {
-        let piece = board.piece_on(square).unwrap();
-        let piece_color = if (board.color_combined(Color::White) & BitBoard::from_square(square)) != BitBoard(0) {
-            Color::White
-        } else {
-            Color::Black
-        };
-        h ^= ZOBRIST_PIECES[piece.to_index()][piece_color.to_index()][square.to_index()];
-    }
-    
-    h ^= ZOBRIST_CASTLING[castling_rights_index(board)];
-    h ^= en_passant_hash(board);
-    
-    if board.side_to_move() == Color::Black {
-        h ^= *ZOBRIST_TURN;
-    }
-    
-    h
-}
+const ZOBRIST_TABLES: ZobristTables = generate_zobrist_tables();
 
-/// Incrementally derives the Zobrist hash of the position after a move, given the hash of
-/// the position before it. `old_board` is the position before the move, `new_board` is
-/// `old_board.make_move_new(mv)`, and `old_hash` is the already-known hash of `old_board`.
+pub const ZOBRIST_PIECES: [[[u64; 64]; 2]; 6] = ZOBRIST_TABLES.pieces;
+pub const ZOBRIST_50: [u64; 32] = ZOBRIST_TABLES.fifty;
+
+/// Returns the 64-bit Zobrist hash of `board`.
 ///
-/// Instead of rescanning every square, this only touches squares whose occupant actually
-/// changed (found by XOR-diffing the per-color occupancy bitboards), plus the cheap
-/// castling-rights / en-passant / side-to-move fields. Diffing occupancy this way naturally
-/// covers quiet moves, captures, promotions, castling (rook shift included), and en-passant
-/// captures without needing any move-type-specific branching.
-pub fn update_zobrist_hash(old_board: &Board, new_board: &Board, old_hash: u64) -> u64 {
-    let mut h = old_hash;
-
-    for &color in &[Color::White, Color::Black] {
-        let old_bb = *old_board.color_combined(color);
-        let new_bb = *new_board.color_combined(color);
-        let changed = old_bb ^ new_bb;
-        let color_idx = color.to_index();
-
-        for square in changed {
-            let sq_bb = BitBoard::from_square(square);
-            if (old_bb & sq_bb) != BitBoard(0) {
-                // A piece of this color left this square (moved away, or was captured).
-                let piece = old_board.piece_on(square).unwrap();
-                h ^= ZOBRIST_PIECES[piece.to_index()][color_idx][square.to_index()];
-            } else {
-                // A piece of this color arrived on this square (moved here, or promoted).
-                let piece = new_board.piece_on(square).unwrap();
-                h ^= ZOBRIST_PIECES[piece.to_index()][color_idx][square.to_index()];
-            }
-        }
-    }
-
-    let old_castling = castling_rights_index(old_board);
-    let new_castling = castling_rights_index(new_board);
-    if old_castling != new_castling {
-        h ^= ZOBRIST_CASTLING[old_castling];
-        h ^= ZOBRIST_CASTLING[new_castling];
-    }
-
-    h ^= en_passant_hash(old_board);
-    h ^= en_passant_hash(new_board);
-
-    // Side to move flips on every move.
-    h ^= *ZOBRIST_TURN;
-
-    h
+/// `chess::Board` already maintains its Zobrist piece hash incrementally inside
+/// `make_move_new` and `null_move` from compile-time fixed-seed tables, and only
+/// includes an en-passant key when an enemy pawn is adjacent to capture. Reusing
+/// `board.get_hash()` avoids redundant dual-hashing and post-move bitboard diffing.
+#[inline(always)]
+pub fn compute_zobrist_hash(board: &Board) -> u64 {
+    board.get_hash()
 }
 
-/// Incrementally derives the Zobrist hash after a null move: side to move flips and any
-/// en-passant square is cleared, but no piece or castling-rights change.
-pub fn update_zobrist_hash_null_move(old_board: &Board, old_hash: u64) -> u64 {
-    old_hash ^ *ZOBRIST_TURN ^ en_passant_hash(old_board)
+/// Folds high `halfmove_clock` values into a TT probe/store key to mitigate Graph
+/// History Interaction (GHI) near 50-move draws while preserving full transposition
+/// sharing when `halfmove_clock < 14` (matching Stockfish's `adjust_key50`).
+#[inline(always)]
+pub const fn adjust_key50(key: u64, halfmove_clock: u16) -> u64 {
+    if halfmove_clock < 14 {
+        key
+    } else if halfmove_clock < 90 {
+        key ^ ZOBRIST_50[((halfmove_clock - 14) / 8) as usize]
+    } else if halfmove_clock < 112 {
+        key ^ ZOBRIST_50[(10 + (halfmove_clock - 90)) as usize]
+    } else {
+        let mut s = ZOBRIST_SEED ^ (halfmove_clock as u64);
+        key ^ splitmix64_step(&mut s)
+    }
 }
 
 pub fn compute_pawn_zobrist_hash(board: &Board) -> u64 {
@@ -146,4 +99,3 @@ pub fn compute_pawn_zobrist_hash(board: &Board) -> u64 {
 
     h
 }
-

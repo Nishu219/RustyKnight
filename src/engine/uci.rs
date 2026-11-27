@@ -1,7 +1,7 @@
 use crate::engine::search::iterative_deepening;
 use crate::engine::transposition_table::TranspositionTable;
 use crate::engine::worker::Worker;
-use crate::engine::zobrist::{compute_zobrist_hash, update_zobrist_hash};
+use crate::engine::zobrist::compute_zobrist_hash;
 use chess::{Board, ChessMove, Color};
 use std::io::{self, BufRead};
 use std::str::FromStr;
@@ -141,6 +141,23 @@ impl UCIEngine {
         }
     }
 
+    fn apply_uci_moves(&mut self, move_tokens: &[&str]) {
+        for move_str in move_tokens {
+            if let Ok(chess_move) = ChessMove::from_str(move_str) {
+                let is_capture = self.board.piece_on(chess_move.get_dest()).is_some();
+                let is_pawn = self.board.piece_on(chess_move.get_source()) == Some(chess::Piece::Pawn);
+                if is_capture || is_pawn {
+                    self.halfmove_clock = 0;
+                } else {
+                    self.halfmove_clock += 1;
+                }
+
+                self.board = self.board.make_move_new(chess_move);
+                self.position_history.push(compute_zobrist_hash(&self.board));
+            }
+        }
+    }
+
     fn handle_position(&mut self, tokens: &[&str]) {
         if tokens.len() < 2 {
             return;
@@ -153,26 +170,10 @@ impl UCIEngine {
             "startpos" => {
                 self.board = Board::default();
                 self.halfmove_clock = 0;
-                let mut current_hash = compute_zobrist_hash(&self.board);
-                self.position_history.push(current_hash);
+                self.position_history.push(compute_zobrist_hash(&self.board));
 
                 if tokens.len() > 2 && tokens[2] == "moves" {
-                    for move_str in &tokens[3..] {
-                        if let Ok(chess_move) = ChessMove::from_str(move_str) {
-                            let is_capture = self.board.piece_on(chess_move.get_dest()).is_some();
-                            let is_pawn = self.board.piece_on(chess_move.get_source()) == Some(chess::Piece::Pawn);
-                            if is_capture || is_pawn {
-                                self.halfmove_clock = 0;
-                            } else {
-                                self.halfmove_clock += 1;
-                            }
-
-                            let new_board = self.board.make_move_new(chess_move);
-                            current_hash = update_zobrist_hash(&self.board, &new_board, current_hash);
-                            self.board = new_board;
-                            self.position_history.push(current_hash);
-                        }
-                    }
+                    self.apply_uci_moves(&tokens[3..]);
                 }
             }
             "fen" => {
@@ -183,9 +184,7 @@ impl UCIEngine {
                 if let Ok(board) = Board::from_str(&fen) {
                     self.board = board;
                     self.halfmove_clock = tokens.get(6).and_then(|s| s.parse::<u16>().ok()).unwrap_or(0);
-
-                    let mut current_hash = compute_zobrist_hash(&self.board);
-                    self.position_history.push(current_hash);
+                    self.position_history.push(compute_zobrist_hash(&self.board));
 
                     let mut moves_start = None;
                     for (i, &token) in tokens.iter().enumerate() {
@@ -196,22 +195,7 @@ impl UCIEngine {
                     }
 
                     if let Some(start) = moves_start {
-                        for move_str in &tokens[start..] {
-                            if let Ok(chess_move) = ChessMove::from_str(move_str) {
-                                let is_capture = self.board.piece_on(chess_move.get_dest()).is_some();
-                                let is_pawn = self.board.piece_on(chess_move.get_source()) == Some(chess::Piece::Pawn);
-                                if is_capture || is_pawn {
-                                    self.halfmove_clock = 0;
-                                } else {
-                                    self.halfmove_clock += 1;
-                                }
-
-                                let new_board = self.board.make_move_new(chess_move);
-                                current_hash = update_zobrist_hash(&self.board, &new_board, current_hash);
-                                self.board = new_board;
-                                self.position_history.push(current_hash);
-                            }
-                        }
+                        self.apply_uci_moves(&tokens[start..]);
                     }
                 }
             }
