@@ -1,13 +1,15 @@
 use crate::engine::constants::*;
 use crate::engine::constants::{CMH_PRUNING_DEPTH, CMH_PRUNING_THRESHOLD, LMR_HIST_DIVISOR};
 use crate::engine::evaluation::{
-    compute_psqt_and_phase, evaluate, piece_to_index, Score, KING_INDEX,
+    compute_psqt_and_phase, evaluate, evaluate_with_lazy, piece_to_index, Score, KING_INDEX,
     PAWN_INDEX, PHASE_VALUES, PSQT, ROOK_INDEX,
 };
 use crate::engine::move_ordering::{
     continuation_bonus, mvv_lva_score, see_capture, MovePicker, ScoredMove, PIECE_VALUES,
 };
-use crate::engine::transposition_table::{TranspositionTable, TTFlag};
+use crate::engine::transposition_table::{
+    TTFlag, TranspositionTable, VALUE_MATE, VALUE_MATE_IN_MAX_PLY, VALUE_NONE,
+};
 use crate::engine::worker::{SearchStats, Worker};
 use crate::engine::zobrist::{adjust_key50, compute_pawn_zobrist_hash, compute_zobrist_hash, ZOBRIST_PIECES};
 use chess::{BitBoard, Board, ChessMove, Color, MoveGen, Piece, Square};
@@ -17,6 +19,31 @@ use std::time::Instant;
 #[inline]
 fn other_color(c: Color) -> Color {
     if c == Color::White { Color::Black } else { Color::White }
+}
+
+#[inline(always)]
+fn can_tt_cutoff(flag: TTFlag, tt_score: i32, alpha: i32, beta: i32) -> bool {
+    tt_score != VALUE_NONE
+        && match flag {
+            TTFlag::Exact => true,
+            TTFlag::Lower => tt_score >= beta,
+            TTFlag::Upper => tt_score <= alpha,
+            TTFlag::None => false,
+        }
+}
+
+#[inline(always)]
+fn refine_eval_with_tt(eval: i32, flag: TTFlag, tt_score: i32) -> i32 {
+    if tt_score == VALUE_NONE {
+        return eval;
+    }
+    let tightens = match flag {
+        TTFlag::Exact => true,
+        TTFlag::Lower => tt_score > eval,
+        TTFlag::Upper => tt_score < eval,
+        TTFlag::None => false,
+    };
+    if tightens { tt_score } else { eval }
 }
 
 #[derive(Clone, Copy)]
@@ -180,25 +207,70 @@ fn quiesce(
     start_time: Instant,
     worker: &mut Worker,
     root_color: Color,
+    tt: &TranspositionTable,
     max_time: f64,
     timeout_occurred: &mut bool,
     ply: usize,
+    halfmove_clock: u16,
     stop_flag: &AtomicBool,
 ) -> i32 {
     let board = &state.board;
+    let is_pv = beta - alpha > 1;
+    let original_alpha = alpha;
+
     worker.stats.nodes += 1;
     worker.stats.qnodes += 1;
     worker.stats.seldepth = worker.stats.seldepth.max(ply);
-    
-    if worker.stats.nodes % TIME_CHECK_INTERVAL == 0 && (stop_flag.load(Ordering::Relaxed) || start_time.elapsed().as_secs_f64() > max_time) {
+
+    if worker.stats.nodes % TIME_CHECK_INTERVAL == 0
+        && (stop_flag.load(Ordering::Relaxed) || start_time.elapsed().as_secs_f64() > max_time)
+    {
         *timeout_occurred = true;
         return evaluate(board, state.psqt, state.phase, state.pawn_hash, 0, -30000, 30000, &mut worker.pawn_table);
     }
 
-    let stand_pat = evaluate(board, state.psqt, state.phase, state.pawn_hash, 0, alpha, beta, &mut worker.pawn_table);
+    let board_hash = adjust_key50(state.position_hash, halfmove_clock);
+    let tt_hit = tt.probe(board_hash, ply);
+    let tt_pv = is_pv || tt_hit.as_ref().map_or(false, |h| h.tt_pv);
+    let tt_move = tt_hit.as_ref().and_then(|h| h.mv);
 
+    if !is_pv {
+        if let Some(ref hit) = tt_hit {
+            if can_tt_cutoff(hit.flag, hit.score, alpha, beta) {
+                worker.stats.tt_hits += 1;
+                return hit.score;
+            }
+        }
+    }
+
+    let (raw_static_eval, mut stand_pat) = if let Some(cached_eval) =
+        tt_hit.as_ref().and_then(|h| (h.eval != VALUE_NONE).then_some(h.eval))
+    {
+        (cached_eval, cached_eval)
+    } else {
+        let (ev, was_lazy) = evaluate_with_lazy(
+            board,
+            state.psqt,
+            state.phase,
+            state.pawn_hash,
+            0,
+            alpha,
+            beta,
+            &mut worker.pawn_table,
+        );
+        (if was_lazy { VALUE_NONE } else { ev }, ev)
+    };
+
+    if let Some(ref hit) = tt_hit {
+        stand_pat = refine_eval_with_tt(stand_pat, hit.flag, hit.score);
+    }
+
+    let mut best_value = stand_pat;
     if stand_pat >= beta {
-        return beta;
+        if tt_hit.is_none() {
+            tt.store(board_hash, 0, stand_pat, raw_static_eval, TTFlag::Lower, None, tt_pv, ply);
+        }
+        return stand_pat;
     }
 
     if stand_pat > alpha {
@@ -217,13 +289,19 @@ fn quiesce(
     for mv in MoveGen::new_legal(board) {
         let is_en_passant = board.piece_on(mv.get_source()) == Some(Piece::Pawn) && board.en_passant() == Some(mv.get_dest());
         if board.piece_on(mv.get_dest()).is_some() || mv.get_promotion().is_some() || is_en_passant {
-            let mvv_lva = mvv_lva_score(board, mv);
+            let score = if Some(mv) == tt_move {
+                10_000_000
+            } else {
+                mvv_lva_score(board, mv)
+            };
             if count < 128 {
-                captures[count] = ScoredMove::new(mv, mvv_lva);
+                captures[count] = ScoredMove::new(mv, score);
                 count += 1;
             }
         }
     }
+
+    let mut best_move = None;
 
     for current_idx in 0..count {
         let mut best_score = captures[current_idx].score;
@@ -237,7 +315,7 @@ fn quiesce(
         captures.swap(current_idx, best_idx);
         let mv = captures[current_idx].mv;
 
-        if !see_capture(board, mv, -50) {
+        if Some(mv) != tt_move && !see_capture(board, mv, -50) {
             continue;
         }
 
@@ -255,11 +333,12 @@ fn quiesce(
             0
         };
         
-        if stand_pat + captured_value + DELTA_MARGIN < alpha {
+        if Some(mv) != tt_move && stand_pat + captured_value + DELTA_MARGIN < alpha {
             continue;
         }
         
         let new_state = state.make_move(mv);
+        tt.prefetch(new_state.position_hash);
         let score = -quiesce(
             &new_state,
             -beta,
@@ -267,9 +346,11 @@ fn quiesce(
             start_time,
             worker,
             root_color,
+            tt,
             max_time,
             timeout_occurred,
             ply + 1,
+            0,
             stop_flag,
         );
 
@@ -277,16 +358,30 @@ fn quiesce(
             break;
         }
 
-        if score >= beta {
-            return beta;
-        }
-
-        if score > alpha {
-            alpha = score;
+        if score > best_value {
+            best_value = score;
+            best_move = Some(mv);
+            if score > alpha {
+                alpha = score;
+                if score >= beta {
+                    break;
+                }
+            }
         }
     }
 
-    alpha
+    if !*timeout_occurred {
+        let flag = if best_value >= beta {
+            TTFlag::Lower
+        } else if best_value > original_alpha {
+            TTFlag::Exact
+        } else {
+            TTFlag::Upper
+        };
+        tt.store(board_hash, 0, best_value, raw_static_eval, flag, best_move, tt_pv, ply);
+    }
+
+    best_value
 }
 
 fn negamax(
@@ -328,36 +423,18 @@ fn negamax(
             return 0; 
         }
 
-        alpha = alpha.max(-30000 + ply as i32);
-        beta = beta.min(30000 - ply as i32);
+        alpha = alpha.max(-VALUE_MATE + ply as i32);
+        beta = beta.min(VALUE_MATE - ply as i32);
         if alpha >= beta {
             return alpha;
         }
     }
 
-    let board_hash = adjust_key50(position_hash, halfmove_clock);
-    let (tt_score, tt_move) = tt.get_with_move(board_hash, depth, alpha, beta);
-    let mut hash_move = tt_move;
-    let mut tt_value = None;
-    if let Some(stored_value) = tt_score {
-        worker.stats.tt_hits += 1;
-        if !is_pv || !is_root {
-            return stored_value;
-        }
-        tt_value = Some(stored_value);
-    }
-    
     let in_check = *board.checkers() != BitBoard(0);
     let mut depth = depth;
     if in_check {
         depth += 1;
     }
-
-    let static_eval = if in_check {
-        -30000 + ply as i32
-    } else {
-        evaluate(board, state.psqt, state.phase, state.pawn_hash, contempt, alpha, beta, &mut worker.pawn_table)
-    };
 
     if depth == 0 {
         return quiesce(
@@ -367,11 +444,57 @@ fn negamax(
             start_time,
             worker,
             root_color,
+            tt,
             max_time,
             timeout_occurred,
             ply,
+            halfmove_clock,
             stop_flag,
         );
+    }
+
+    let board_hash = adjust_key50(position_hash, halfmove_clock);
+    let tt_hit = tt.probe(board_hash, ply);
+    let tt_pv = is_pv || tt_hit.as_ref().map_or(false, |h| h.tt_pv);
+    let mut hash_move = tt_hit.as_ref().and_then(|h| h.mv);
+    let mut tt_value = None;
+
+    if let Some(ref hit) = tt_hit {
+        if hit.score != VALUE_NONE {
+            if !is_pv && !is_root && hit.depth >= depth && can_tt_cutoff(hit.flag, hit.score, alpha, beta) {
+                worker.stats.tt_hits += 1;
+                return hit.score;
+            }
+            if hit.flag != TTFlag::Upper {
+                tt_value = Some(hit.score);
+            }
+        }
+    }
+
+    let (raw_static_eval, mut static_eval) = if in_check {
+        (VALUE_NONE, -VALUE_MATE + ply as i32)
+    } else if let Some(cached_eval) =
+        tt_hit.as_ref().and_then(|h| (h.eval != VALUE_NONE).then_some(h.eval))
+    {
+        (cached_eval, cached_eval)
+    } else {
+        let (ev, was_lazy) = evaluate_with_lazy(
+            board,
+            state.psqt,
+            state.phase,
+            state.pawn_hash,
+            contempt,
+            alpha,
+            beta,
+            &mut worker.pawn_table,
+        );
+        (if was_lazy { VALUE_NONE } else { ev }, ev)
+    };
+
+    if !in_check {
+        if let Some(ref hit) = tt_hit {
+            static_eval = refine_eval_with_tt(static_eval, hit.flag, hit.score);
+        }
     }
 
     if !is_pv && !in_check {
@@ -387,9 +510,11 @@ fn negamax(
                     start_time,
                     worker,
                     root_color,
+                    tt,
                     max_time,
                     timeout_occurred,
                     ply,
+                    halfmove_clock,
                     stop_flag,
                 );
                 if *timeout_occurred {
@@ -427,6 +552,7 @@ fn negamax(
                 r = r.min(depth - 1);
 
                 if let Some(null_state) = state.null_move() {
+                    tt.prefetch(adjust_key50(null_state.position_hash, halfmove_clock + 1));
                     let null_score = -negamax(
                         &null_state,
                         depth.saturating_sub(r),
@@ -458,13 +584,17 @@ fn negamax(
         }
 
         // ProbCut
-        if depth >= 5 && !in_check && beta.abs() < 29000 {
+        if depth >= 5 && !in_check && beta.abs() < VALUE_MATE_IN_MAX_PLY {
             let probcut_beta = beta + 200;
             let probcut_see_threshold = probcut_beta - static_eval;
 
-            if let Some(tt_val) = tt.get(board_hash, depth - 3, probcut_beta - 1, probcut_beta) {
-                if tt_val >= probcut_beta {
-                    return tt_val;
+            if let Some(ref hit) = tt_hit {
+                if hit.depth >= depth - 3
+                    && hit.score != VALUE_NONE
+                    && hit.score >= probcut_beta
+                    && (hit.flag == TTFlag::Exact || hit.flag == TTFlag::Lower)
+                {
+                    return hit.score;
                 }
             }
 
@@ -490,6 +620,7 @@ fn negamax(
 
                 let new_state = state.make_move(mv);
                 let new_position_hash = new_state.position_hash;
+                tt.prefetch(new_position_hash);
                 worker.push_repetition(new_position_hash);
 
                 let score = -negamax(
@@ -518,7 +649,7 @@ fn negamax(
                 }
 
                 if score >= probcut_beta {
-                    tt.store(board_hash, depth - 3, score, TTFlag::Lower, Some(mv));
+                    tt.store(board_hash, depth - 3, score, raw_static_eval, TTFlag::Lower, Some(mv), tt_pv, ply);
                     return score;
                 }
             }
@@ -557,86 +688,88 @@ fn negamax(
 
     // Singular Extensions
     let mut singular_extension = 0;
-    if !is_root 
-        && depth >= SINGULAR_DEPTH 
-        && hash_move.is_some() 
+    if !is_root
+        && depth >= SINGULAR_DEPTH
+        && hash_move.is_some()
         && !in_check
         && tt_value.is_some()
     {
-        let tt_entry_depth = tt.get_depth(board_hash);
-        
-        if let Some(entry_depth) = tt_entry_depth {
-            if entry_depth >= depth - 3 {
+        if let Some(ref hit) = tt_hit {
+            if hit.depth >= depth - 3 && hit.score.abs() < VALUE_MATE_IN_MAX_PLY {
                 let hash_mv = hash_move.unwrap();
-                let tt_val = tt_value.unwrap();
-                
-                let singular_beta = tt_val - depth as i32 * SINGULAR_MARGIN_MULTIPLIER;
-                let singular_depth = (depth - 1) / 2;
-                
-                let mut best_singular_score = -32000;
-                let mut is_singular = true;
-                
-                let mut picker = MovePicker::new(board, Some(hash_mv), singular_depth, None, None, worker);
-                
-                while let Some(mv) = picker.next(board, worker) {
-                    if mv == hash_mv {
-                        continue;
-                    }
-                    
-                    if *timeout_occurred {
-                        is_singular = false;
-                        break;
-                    }
-                    
-                    let new_state = state.make_move(mv);
-                    let new_position_hash = new_state.position_hash;
-                    worker.push_repetition(new_position_hash);
-                    
-                    let score = -negamax(
-                        &new_state,
-                        singular_depth,
-                        -singular_beta - 1,
-                        -singular_beta,
-                        start_time,
-                        ply + 1,
-                        worker,
-                        root_color,
-                        tt,
-                        max_time,
-                        timeout_occurred,
-                        None,
-                        None,
-                        contempt,
-                        {
+                if board.legal(hash_mv) {
+                    let tt_val = tt_value.unwrap();
+
+                    let singular_beta = tt_val - depth as i32 * SINGULAR_MARGIN_MULTIPLIER;
+                    let singular_depth = (depth - 1) / 2;
+
+                    let mut best_singular_score = -32000;
+                    let mut is_singular = true;
+
+                    let mut picker = MovePicker::new(board, Some(hash_mv), singular_depth, None, None, worker);
+
+                    while let Some(mv) = picker.next(board, worker) {
+                        if mv == hash_mv {
+                            continue;
+                        }
+
+                        if *timeout_occurred {
+                            is_singular = false;
+                            break;
+                        }
+
+                        let new_state = state.make_move(mv);
+                        let new_position_hash = new_state.position_hash;
+                        let next_clock = {
                             let is_capture = board.piece_on(mv.get_dest()).is_some();
                             let is_pawn = board.piece_on(mv.get_source()) == Some(chess::Piece::Pawn);
                             if is_capture || is_pawn { 0 } else { halfmove_clock + 1 }
-                        },
-                        stop_flag,
-                    );
-                    
-                    worker.pop_repetition();
-                    
-                    if *timeout_occurred {
-                        is_singular = false;
-                        break;
+                        };
+                        tt.prefetch(adjust_key50(new_position_hash, next_clock));
+                        worker.push_repetition(new_position_hash);
+
+                        let score = -negamax(
+                            &new_state,
+                            singular_depth,
+                            -singular_beta - 1,
+                            -singular_beta,
+                            start_time,
+                            ply + 1,
+                            worker,
+                            root_color,
+                            tt,
+                            max_time,
+                            timeout_occurred,
+                            None,
+                            None,
+                            contempt,
+                            next_clock,
+                            stop_flag,
+                        );
+
+                        worker.pop_repetition();
+
+                        if *timeout_occurred {
+                            is_singular = false;
+                            break;
+                        }
+
+                        best_singular_score = best_singular_score.max(score);
+
+                        if score >= singular_beta {
+                            is_singular = false;
+                            break;
+                        }
                     }
-                    
-                    best_singular_score = best_singular_score.max(score);
-                    
-                    if score >= singular_beta {
-                        is_singular = false;
-                        break;
-                    }
-                }
-                
-                if !*timeout_occurred && is_singular {
-                    singular_extension = 1;
-                    
-                    if depth >= DOUBLE_EXTENSION_DEPTH 
-                        && best_singular_score < singular_beta - DOUBLE_EXTENSION_MARGIN
-                    {
-                        singular_extension = 2;
+
+                    if !*timeout_occurred && is_singular {
+                        singular_extension = 1;
+
+                        if depth >= DOUBLE_EXTENSION_DEPTH
+                            && best_singular_score < singular_beta - DOUBLE_EXTENSION_MARGIN
+                        {
+                            singular_extension = 2;
+                        }
                     }
                 }
             }
@@ -645,12 +778,13 @@ fn negamax(
 
     // Mate Threat Extension
     let mut mate_threat_extension = 0;
-    if !is_pv 
-        && !in_check 
-        && depth >= MATE_THREAT_DEPTH 
+    if !is_pv
+        && !in_check
+        && depth >= MATE_THREAT_DEPTH
         && static_eval < beta - 300
     {
         if let Some(null_state) = state.null_move() {
+            tt.prefetch(adjust_key50(null_state.position_hash, halfmove_clock + 1));
             let threat_score = -negamax(
                 &null_state,
                 depth.saturating_sub(3),
@@ -669,8 +803,8 @@ fn negamax(
                 halfmove_clock + 1,
                 stop_flag,
             );
-            
-            if !*timeout_occurred && threat_score >= beta && threat_score.abs() > 29000 {
+
+            if !*timeout_occurred && threat_score >= beta && threat_score.abs() > VALUE_MATE_IN_MAX_PLY {
                 mate_threat_extension = 1;
             }
         }
@@ -817,6 +951,7 @@ fn negamax(
         }
 
         let new_position_hash = new_state.position_hash;
+        tt.prefetch(adjust_key50(new_position_hash, next_halfmove_clock));
         worker.push_repetition(new_position_hash);
 
         // Extensions
@@ -855,6 +990,9 @@ fn negamax(
 
             if !is_pv {
                 r_scaled += 716;
+                if tt_pv {
+                    r_scaled -= 300;
+                }
             } else {
                 r_scaled -= 204;
             }
@@ -1053,21 +1191,25 @@ fn negamax(
         }
     }
 
+    if *timeout_occurred {
+        return 0;
+    }
+
     if moves_searched == 0 {
-        return if in_check { -30000 + ply as i32 } else { 0 };
+        let terminal_score = if in_check { -VALUE_MATE + ply as i32 } else { 0 };
+        tt.store(board_hash, depth, terminal_score, raw_static_eval, TTFlag::Exact, None, tt_pv, ply);
+        return terminal_score;
     }
 
-    if !*timeout_occurred {
-        let flag = if best_value <= original_alpha {
-            TTFlag::Upper
-        } else if best_value >= beta {
-            TTFlag::Lower
-        } else {
-            TTFlag::Exact
-        };
+    let flag = if best_value <= original_alpha {
+        TTFlag::Upper
+    } else if best_value >= beta {
+        TTFlag::Lower
+    } else {
+        TTFlag::Exact
+    };
 
-        tt.store(board_hash, depth, best_value, flag, best_move);
-    }
+    tt.store(board_hash, depth, best_value, raw_static_eval, flag, best_move, tt_pv, ply);
 
     best_value
 }

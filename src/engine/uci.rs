@@ -65,6 +65,7 @@ impl UCIEngine {
                         pos_hist,
                     } => {
                         worker.clear_for_search();
+                        current_tt.new_search();
                         for &hash in &pos_hist {
                             worker.push_repetition(hash);
                         }

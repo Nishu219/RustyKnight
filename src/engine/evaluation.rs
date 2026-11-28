@@ -1260,7 +1260,7 @@ fn evaluate_minor_piece_outposts(
     score
 }
 
-pub fn evaluate(
+pub fn evaluate_with_lazy(
     board: &Board,
     psqt: Score,
     phase: i32,
@@ -1269,7 +1269,7 @@ pub fn evaluate(
     _alpha: i32,
     beta: i32,
     pawn_table: &mut PawnHashTable,
-) -> i32 {
+) -> (i32, bool) {
     let mut score = psqt.interpolate(phase);
 
     let white_pawns = board.pieces(Piece::Pawn) & board.color_combined(Color::White);
@@ -1281,7 +1281,7 @@ pub fn evaluate(
     // Safe Lazy Evaluation: fail-high against beta only (identical to 145d5d1)
     let current_lazy_score = if board.side_to_move() == Color::White { score } else { -score };
     if current_lazy_score - LAZY_EVAL_MARGIN >= beta {
-        return current_lazy_score;
+        return (current_lazy_score, true);
     }
 
     let not_a_file = BitBoard::new(0xFEFEFEFEFEFEFEFE);
@@ -1307,9 +1307,23 @@ pub fn evaluate(
         score -= ((25 * phase) + (40 * (24 - phase))) / 24;
     }
 
-    if board.side_to_move() == Color::White {
+    let final_score = if board.side_to_move() == Color::White {
         score
     } else {
         -score
-    }
+    };
+    (final_score, false)
+}
+
+pub fn evaluate(
+    board: &Board,
+    psqt: Score,
+    phase: i32,
+    pawn_hash: u64,
+    contempt: i32,
+    alpha: i32,
+    beta: i32,
+    pawn_table: &mut PawnHashTable,
+) -> i32 {
+    evaluate_with_lazy(board, psqt, phase, pawn_hash, contempt, alpha, beta, pawn_table).0
 }
