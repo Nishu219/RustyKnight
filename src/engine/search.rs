@@ -5,7 +5,8 @@ use crate::engine::evaluation::{
     PAWN_INDEX, PHASE_VALUES, PSQT, ROOK_INDEX,
 };
 use crate::engine::move_ordering::{
-    continuation_bonus, mvv_lva_score, see_capture, MovePicker, ScoredMove, PIECE_VALUES,
+    continuation_bonus, is_en_passant, mvv_lva_score, see_capture, MovePicker, ScoredMove,
+    PIECE_VALUES,
 };
 use crate::engine::transposition_table::{
     TTFlag, TranspositionTable, VALUE_MATE, VALUE_MATE_IN_MAX_PLY, VALUE_NONE,
@@ -287,8 +288,7 @@ fn quiesce(
     let mut captures = [ScoredMove::new(ChessMove::new(unsafe { Square::new(0) }, unsafe { Square::new(0) }, None), 0); 128];
     let mut count = 0;
     for mv in MoveGen::new_legal(board) {
-        let is_en_passant = board.piece_on(mv.get_source()) == Some(Piece::Pawn) && board.en_passant() == Some(mv.get_dest());
-        if board.piece_on(mv.get_dest()).is_some() || mv.get_promotion().is_some() || is_en_passant {
+        if board.piece_on(mv.get_dest()).is_some() || mv.get_promotion().is_some() || is_en_passant(board, mv) {
             let score = if Some(mv) == tt_move {
                 10_000_000
             } else {
@@ -327,7 +327,7 @@ fn quiesce(
             PIECE_VALUES[captured_piece.to_index()]
         } else if mv.get_promotion().is_some() {
             PIECE_VALUES[Piece::Queen.to_index()] - PIECE_VALUES[Piece::Pawn.to_index()]
-        } else if board.piece_on(mv.get_source()) == Some(Piece::Pawn) && board.en_passant() == Some(mv.get_dest()) {
+        } else if is_en_passant(board, mv) {
             PIECE_VALUES[Piece::Pawn.to_index()]
         } else {
             0
@@ -400,6 +400,7 @@ fn negamax(
     previous_2_move: Option<ChessMove>,
     contempt: i32,
     halfmove_clock: u16,
+    plies_from_null: u16,
     stop_flag: &AtomicBool,
 ) -> i32 {
     let board = &state.board;
@@ -419,8 +420,19 @@ fn negamax(
 
     // Draw and mate distance pruning
     if ply > 0 {
-        if halfmove_clock >= 100 || worker.is_repetition(position_hash) {
+        if halfmove_clock >= 100
+            || worker.is_repetition(position_hash, ply, halfmove_clock, plies_from_null)
+        {
             return 0; 
+        }
+
+        if alpha < 0
+            && worker.has_upcoming_repetition(board, position_hash, ply, halfmove_clock, plies_from_null)
+        {
+            alpha = 0;
+            if alpha >= beta {
+                return alpha;
+            }
         }
 
         alpha = alpha.max(-VALUE_MATE + ply as i32);
@@ -553,6 +565,7 @@ fn negamax(
 
                 if let Some(null_state) = state.null_move() {
                     tt.prefetch(adjust_key50(null_state.position_hash, halfmove_clock + 1));
+                    worker.push_repetition(null_state.position_hash);
                     let null_score = -negamax(
                         &null_state,
                         depth.saturating_sub(r),
@@ -569,8 +582,10 @@ fn negamax(
                         None,
                         contempt,
                         halfmove_clock + 1,
+                        0,
                         stop_flag,
                     );
+                    worker.pop_repetition();
 
                     if *timeout_occurred {
                         return evaluate(board, state.psqt, state.phase, state.pawn_hash, 0, -30000, 30000, &mut worker.pawn_table);
@@ -601,7 +616,7 @@ fn negamax(
             let mut probcut_moves = [ScoredMove::new(ChessMove::new(unsafe { Square::new(0) }, unsafe { Square::new(0) }, None), 0); 256];
             let mut probcut_count = 0;
             for mv in MoveGen::new_legal(board) {
-                if (board.piece_on(mv.get_dest()).is_some() || mv.get_promotion().is_some())
+                if (board.piece_on(mv.get_dest()).is_some() || mv.get_promotion().is_some() || is_en_passant(board, mv))
                     && see_capture(board, mv, probcut_see_threshold)
                 {
                     probcut_moves[probcut_count] = ScoredMove::new(mv, mvv_lva_score(board, mv));
@@ -639,6 +654,7 @@ fn negamax(
                     previous_move,
                     contempt,
                     0,
+                    plies_from_null.saturating_add(1),
                     stop_flag,
                 );
 
@@ -679,6 +695,7 @@ fn negamax(
             previous_2_move,
             contempt,
             halfmove_clock,
+            plies_from_null,
             stop_flag,
         );
         if !*timeout_occurred {
@@ -744,6 +761,7 @@ fn negamax(
                             None,
                             contempt,
                             next_clock,
+                            plies_from_null.saturating_add(1),
                             stop_flag,
                         );
 
@@ -785,6 +803,7 @@ fn negamax(
     {
         if let Some(null_state) = state.null_move() {
             tt.prefetch(adjust_key50(null_state.position_hash, halfmove_clock + 1));
+            worker.push_repetition(null_state.position_hash);
             let threat_score = -negamax(
                 &null_state,
                 depth.saturating_sub(3),
@@ -801,8 +820,10 @@ fn negamax(
                 None,
                 contempt,
                 halfmove_clock + 1,
+                0,
                 stop_flag,
             );
+            worker.pop_repetition();
 
             if !*timeout_occurred && threat_score >= beta && threat_score.abs() > VALUE_MATE_IN_MAX_PLY {
                 mate_threat_extension = 1;
@@ -840,8 +861,7 @@ fn negamax(
         }
 
         let moving_piece = board.piece_on(mv.get_source());
-        let is_en_passant = moving_piece == Some(chess::Piece::Pawn) && board.en_passant() == Some(mv.get_dest());
-        let is_capture = board.piece_on(mv.get_dest()).is_some() || is_en_passant;
+        let is_capture = board.piece_on(mv.get_dest()).is_some() || is_en_passant(board, mv);
         let is_promotion = mv.get_promotion().is_some();
         let is_quiet = !is_capture && !is_promotion;
         let is_hash_move = hash_move.is_some() && mv == hash_move.unwrap();
@@ -1018,6 +1038,7 @@ fn negamax(
         }
 
         // PVS
+        let next_plies_from_null = plies_from_null.saturating_add(1);
         let score = if i == 0 {
             -negamax(
                 &new_state,
@@ -1035,6 +1056,7 @@ fn negamax(
                 previous_move,
                 contempt,
                 next_halfmove_clock,
+                next_plies_from_null,
                 stop_flag,
             )
         } else {
@@ -1054,6 +1076,7 @@ fn negamax(
                 previous_move,
                 contempt,
                 next_halfmove_clock,
+                next_plies_from_null,
                 stop_flag,
             );
 
@@ -1079,6 +1102,7 @@ fn negamax(
                         previous_move,
                         contempt,
                         next_halfmove_clock,
+                        next_plies_from_null,
                         stop_flag,
                     );
                 }
@@ -1104,6 +1128,7 @@ fn negamax(
                             previous_move,
                             contempt,
                             next_halfmove_clock,
+                            next_plies_from_null,
                             stop_flag,
                         )
                     } else {
@@ -1288,6 +1313,7 @@ pub fn iterative_deepening(
                 None,
                 contempt,
                 halfmove_clock,
+                u16::MAX,
                 stop_flag,
             );
 
@@ -1424,5 +1450,52 @@ pub fn iterative_deepening(
     best_move.or_else(|| {
         MoveGen::new_legal(board).next()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::str::FromStr;
+
+    #[test]
+    fn quiesce_captures_en_passant() {
+        let ep_board = Board::from_str("4k3/7p/8/3Pp3/8/8/8/4K3 w - e6 0 1").unwrap();
+        let no_ep_board = Board::from_str("4k3/7p/8/3Pp3/8/8/8/4K3 w - - 0 1").unwrap();
+
+        let mut worker = Worker::new(1);
+        let tt = TranspositionTable::new(1);
+        let stop = AtomicBool::new(false);
+        let mut timeout = false;
+
+        let ep_score = quiesce(
+            &SearchState::new(ep_board),
+            -30000,
+            30000,
+            Instant::now(),
+            &mut worker,
+            Color::White,
+            &tt,
+            5.0,
+            &mut timeout,
+            1,
+            0,
+            &stop,
+        );
+        let no_ep_score = quiesce(
+            &SearchState::new(no_ep_board),
+            -30000,
+            30000,
+            Instant::now(),
+            &mut worker,
+            Color::White,
+            &tt,
+            5.0,
+            &mut timeout,
+            1,
+            0,
+            &stop,
+        );
+        assert!(ep_score > no_ep_score + 80);
+    }
 }
 

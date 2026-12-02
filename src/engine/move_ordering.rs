@@ -5,6 +5,22 @@ pub const PIECE_VALUES: [i32; 6] = [100, 320, 330, 500, 900, 0];
 
 pub type ContinuationHistoryTable = [[[[i16; 64]; 6]; 64]; 6];
 
+/// Returns `true` if `mv` is an en-passant capture on `board`.
+///
+/// In `chess::Board`, `board.en_passant()` stores the square of the pawn that
+/// just double-pushed (rank 4/5), not the capture destination square (rank 3/6).
+#[inline(always)]
+pub fn is_en_passant(board: &Board, mv: ChessMove) -> bool {
+    let Some(ep_sq) = board.en_passant() else {
+        return false;
+    };
+    let from = mv.get_source();
+    let to = mv.get_dest();
+    to == ep_sq.uforward(board.side_to_move())
+        && from.get_file() != to.get_file()
+        && board.piece_on(from) == Some(Piece::Pawn)
+}
+
 /// Static Exchange Evaluation with Threshold
 /// Returns TRUE if the capture sequence meets or exceeds the threshold
 /// Returns FALSE if the capture sequence is below the threshold
@@ -18,10 +34,12 @@ pub fn see_capture(board: &Board, mv: ChessMove, threshold: i32) -> bool {
     let to_square = mv.get_dest();
     let from_square = mv.get_source();
 
+    let mut ep_captured_sq = None;
     let captured_piece = match board.piece_on(to_square) {
         Some(p) => p,
         None => {
-            if board.piece_on(from_square) == Some(Piece::Pawn) && board.en_passant() == Some(to_square) {
+            if is_en_passant(board, mv) {
+                ep_captured_sq = board.en_passant();
                 Piece::Pawn
             } else if mv.get_promotion().is_some() {
                 return PIECE_VALUES[Piece::Queen.to_index()] - PIECE_VALUES[Piece::Pawn.to_index()]
@@ -56,66 +74,48 @@ pub fn see_capture(board: &Board, mv: ChessMove, threshold: i32) -> bool {
     };
     let opponent = !to_move;
 
-    let mut attacks_to_move = BitBoard::new(0);
-    let mut attacks_opponent = BitBoard::new(0);
+    let pawns = *board.pieces(Piece::Pawn);
+    let opp_pawns = chess::get_pawn_attacks(to_square, to_move, pawns & board.color_combined(opponent));
 
-    attacks_to_move |= get_pawn_attackers(to_square, to_move, board);
-    attacks_opponent |= get_pawn_attackers(to_square, opponent, board);
-
-    if attacks_opponent != BitBoard::new(0)
+    if opp_pawns != BitBoard(0)
         && see_value - trophy_value + PIECE_VALUES[Piece::Pawn.to_index()] < threshold
     {
         return false;
     }
 
-    let knight_attacks = chess::get_knight_moves(to_square);
-    attacks_to_move |= knight_attacks & board.pieces(Piece::Knight) & board.color_combined(to_move);
-    attacks_opponent |=
-        knight_attacks & board.pieces(Piece::Knight) & board.color_combined(opponent);
-
-    let king_attacks = get_king_attacks(to_square);
-    attacks_to_move |= king_attacks & board.pieces(Piece::King) & board.color_combined(to_move);
-    attacks_opponent |= king_attacks & board.pieces(Piece::King) & board.color_combined(opponent);
-
-    let bishop_rays = chess::get_bishop_rays(to_square);
-    attacks_to_move |= bishop_rays
-        & (board.pieces(Piece::Bishop) | board.pieces(Piece::Queen))
-        & board.color_combined(to_move);
-    attacks_opponent |= bishop_rays
-        & (board.pieces(Piece::Bishop) | board.pieces(Piece::Queen))
-        & board.color_combined(opponent);
-
-    let rook_rays = chess::get_rook_rays(to_square);
-    attacks_to_move |= rook_rays
-        & (board.pieces(Piece::Rook) | board.pieces(Piece::Queen))
-        & board.color_combined(to_move);
-    attacks_opponent |= rook_rays
-        & (board.pieces(Piece::Rook) | board.pieces(Piece::Queen))
-        & board.color_combined(opponent);
-
-    let mut all_pieces = *board.combined();
     let from_bb = BitBoard::from_square(from_square);
-    attacks_to_move ^= from_bb;
-    all_pieces ^= from_bb;
+    let mut all_pieces = *board.combined() ^ from_bb;
+    if let Some(ep_sq) = ep_captured_sq {
+        all_pieces ^= BitBoard::from_square(ep_sq);
+    }
+
+    let diag_sliders = *board.pieces(Piece::Bishop) | *board.pieces(Piece::Queen);
+    let ortho_sliders = *board.pieces(Piece::Rook) | *board.pieces(Piece::Queen);
+    let bishop_rays = chess::get_bishop_rays(to_square);
+    let rook_rays = chess::get_rook_rays(to_square);
+
+    let mut attackers = (opp_pawns
+        | chess::get_pawn_attacks(to_square, opponent, pawns & board.color_combined(to_move))
+        | (chess::get_knight_moves(to_square) & *board.pieces(Piece::Knight))
+        | (chess::get_king_moves(to_square) & *board.pieces(Piece::King))
+        | (chess::get_bishop_moves(to_square, all_pieces) & diag_sliders)
+        | (chess::get_rook_moves(to_square, all_pieces) & ortho_sliders))
+        & all_pieces;
 
     loop {
-        if attacks_opponent == BitBoard::new(0) {
-            trophy_value = 0;
-        } else if let Some((attacker_sq, attacker_piece)) =
-            find_least_valuable_attacker_threshold(
-                board,
-                opponent,
-                attacks_opponent,
-                all_pieces,
-                to_square,
-            )
-        {
+        if let Some(attacker_piece) = pop_least_valuable_attacker(
+            board,
+            opponent,
+            to_square,
+            &mut attackers,
+            &mut all_pieces,
+            diag_sliders,
+            ortho_sliders,
+            bishop_rays,
+            rook_rays,
+        ) {
             see_value -= trophy_value;
             trophy_value = PIECE_VALUES[attacker_piece.to_index()];
-
-            let attacker_bb = BitBoard::from_square(attacker_sq);
-            attacks_opponent ^= attacker_bb;
-            all_pieces ^= attacker_bb;
         } else {
             trophy_value = 0;
         }
@@ -128,21 +128,19 @@ pub fn see_capture(board: &Board, mv: ChessMove, threshold: i32) -> bool {
             return false;
         }
 
-        if attacks_to_move == BitBoard::new(0) {
-            trophy_value = 0;
-        } else if let Some((attacker_sq, attacker_piece)) = find_least_valuable_attacker_threshold(
+        if let Some(attacker_piece) = pop_least_valuable_attacker(
             board,
             to_move,
-            attacks_to_move,
-            all_pieces,
             to_square,
+            &mut attackers,
+            &mut all_pieces,
+            diag_sliders,
+            ortho_sliders,
+            bishop_rays,
+            rook_rays,
         ) {
             see_value += trophy_value;
             trophy_value = PIECE_VALUES[attacker_piece.to_index()];
-
-            let attacker_bb = BitBoard::from_square(attacker_sq);
-            attacks_to_move ^= attacker_bb;
-            all_pieces ^= attacker_bb;
         } else {
             trophy_value = 0;
         }
@@ -157,166 +155,51 @@ pub fn see_capture(board: &Board, mv: ChessMove, threshold: i32) -> bool {
     }
 }
 
-/// Get pawn attackers of a square for a specific color
+/// Pops the least valuable attacker for `color` and uncovers X-ray sliders behind it in O(1).
 #[inline]
-fn get_pawn_attackers(square: Square, color: Color, board: &Board) -> BitBoard {
-    // Pawns attack diagonally opposite to their move direction
-    let file = square.get_file().to_index() as i32;
-    let rank = square.get_rank().to_index() as i32;
-    let mut attackers = BitBoard::new(0);
-
-    match color {
-        Color::White => {
-            // White pawns attack from below (lower ranks)
-            if rank > 0 {
-                if file > 0 {
-                    let sq = unsafe { Square::new(((rank - 1) * 8 + file - 1) as u8) };
-                    attackers |= BitBoard::from_square(sq);
-                }
-                if file < 7 {
-                    let sq = unsafe { Square::new(((rank - 1) * 8 + file + 1) as u8) };
-                    attackers |= BitBoard::from_square(sq);
-                }
-            }
-        }
-        Color::Black => {
-            // Black pawns attack from above (higher ranks)
-            if rank < 7 {
-                if file > 0 {
-                    let sq = unsafe { Square::new(((rank + 1) * 8 + file - 1) as u8) };
-                    attackers |= BitBoard::from_square(sq);
-                }
-                if file < 7 {
-                    let sq = unsafe { Square::new(((rank + 1) * 8 + file + 1) as u8) };
-                    attackers |= BitBoard::from_square(sq);
-                }
-            }
-        }
-    }
-
-    attackers & board.pieces(Piece::Pawn) & board.color_combined(color)
-}
-
-#[inline]
-fn find_least_valuable_attacker_threshold(
+#[allow(clippy::too_many_arguments)]
+fn pop_least_valuable_attacker(
     board: &Board,
     color: Color,
-    attackers: BitBoard,
-    all_pieces: BitBoard,
-    target_square: Square,
-) -> Option<(Square, Piece)> {
-    let pawns = attackers & board.pieces(Piece::Pawn) & board.color_combined(color);
-    if pawns != BitBoard::new(0) {
-        for sq in pawns {
-            return Some((sq, Piece::Pawn));
-        }
+    to_square: Square,
+    attackers: &mut BitBoard,
+    all_pieces: &mut BitBoard,
+    diag_sliders: BitBoard,
+    ortho_sliders: BitBoard,
+    bishop_rays: BitBoard,
+    rook_rays: BitBoard,
+) -> Option<Piece> {
+    const PIECE_ORDER: [Piece; 6] = [
+        Piece::Pawn,
+        Piece::Knight,
+        Piece::Bishop,
+        Piece::Rook,
+        Piece::Queen,
+        Piece::King,
+    ];
+
+    let side_attackers = *attackers & *board.color_combined(color);
+    if side_attackers == BitBoard(0) {
+        return None;
     }
 
-    let knights = attackers & board.pieces(Piece::Knight) & board.color_combined(color);
-    if knights != BitBoard::new(0) {
-        for sq in knights {
-            return Some((sq, Piece::Knight));
-        }
-    }
-
-    let bishops = attackers & board.pieces(Piece::Bishop) & board.color_combined(color);
-    if bishops != BitBoard::new(0) {
-        for sq in bishops {
-            if !is_path_blocked(sq, target_square, all_pieces) {
-                return Some((sq, Piece::Bishop));
+    for piece in PIECE_ORDER {
+        let bb = side_attackers & *board.pieces(piece);
+        if bb != BitBoard(0) {
+            let attacker_bb = BitBoard::from_square(bb.to_square());
+            *all_pieces ^= attacker_bb;
+            *attackers ^= attacker_bb;
+            if (attacker_bb & bishop_rays) != BitBoard(0) {
+                *attackers |= chess::get_bishop_moves(to_square, *all_pieces) & diag_sliders & *all_pieces;
             }
-        }
-    }
-
-    let rooks = attackers & board.pieces(Piece::Rook) & board.color_combined(color);
-    if rooks != BitBoard::new(0) {
-        for sq in rooks {
-            if !is_path_blocked(sq, target_square, all_pieces) {
-                return Some((sq, Piece::Rook));
+            if (attacker_bb & rook_rays) != BitBoard(0) {
+                *attackers |= chess::get_rook_moves(to_square, *all_pieces) & ortho_sliders & *all_pieces;
             }
-        }
-    }
-
-    let queens = attackers & board.pieces(Piece::Queen) & board.color_combined(color);
-    if queens != BitBoard::new(0) {
-        for sq in queens {
-            if !is_path_blocked(sq, target_square, all_pieces) {
-                return Some((sq, Piece::Queen));
-            }
-        }
-    }
-
-    let kings = attackers & board.pieces(Piece::King) & board.color_combined(color);
-    if kings != BitBoard::new(0) {
-        for sq in kings {
-            return Some((sq, Piece::King));
+            return Some(piece);
         }
     }
 
     None
-}
-
-#[inline]
-fn is_path_blocked(from: Square, to: Square, occupied: BitBoard) -> bool {
-    let from_file = from.get_file().to_index() as i32;
-    let from_rank = from.get_rank().to_index() as i32;
-    let to_file = to.get_file().to_index() as i32;
-    let to_rank = to.get_rank().to_index() as i32;
-
-    let file_diff = to_file - from_file;
-    let rank_diff = to_rank - from_rank;
-
-    let file_step = if file_diff > 0 {
-        1
-    } else if file_diff < 0 {
-        -1
-    } else {
-        0
-    };
-    let rank_step = if rank_diff > 0 {
-        1
-    } else if rank_diff < 0 {
-        -1
-    } else {
-        0
-    };
-
-    let mut current_file = from_file + file_step;
-    let mut current_rank = from_rank + rank_step;
-
-    while current_file != to_file || current_rank != to_rank {
-        let sq = unsafe { Square::new((current_rank * 8 + current_file) as u8) };
-        if (occupied & BitBoard::from_square(sq)) != BitBoard::new(0) {
-            return true;
-        }
-        current_file += file_step;
-        current_rank += rank_step;
-    }
-
-    false
-}
-
-#[inline]
-fn get_king_attacks(square: Square) -> BitBoard {
-    let file = square.get_file().to_index() as i32;
-    let rank = square.get_rank().to_index() as i32;
-    let mut attacks = BitBoard::new(0);
-
-    for df in -1..=1 {
-        for dr in -1..=1 {
-            if df == 0 && dr == 0 {
-                continue;
-            }
-            let new_file = file + df;
-            let new_rank = rank + dr;
-            if new_file >= 0 && new_file < 8 && new_rank >= 0 && new_rank < 8 {
-                let sq = unsafe { Square::new((new_rank * 8 + new_file) as u8) };
-                attacks |= BitBoard::from_square(sq);
-            }
-        }
-    }
-
-    attacks
 }
 
 #[inline]
@@ -325,7 +208,7 @@ pub fn mvv_lva_score(board: &Board, mv: ChessMove) -> i32 {
         PIECE_VALUES[captured_piece.to_index()]
     } else if mv.get_promotion().is_some() {
         PIECE_VALUES[Piece::Queen.to_index()]
-    } else if board.piece_on(mv.get_source()) == Some(Piece::Pawn) && board.en_passant() == Some(mv.get_dest()) {
+    } else if is_en_passant(board, mv) {
         PIECE_VALUES[Piece::Pawn.to_index()]
     } else {
         0
@@ -473,8 +356,7 @@ impl MovePicker {
                     for mv in MoveGen::new_legal(board) {
                         let dest_piece = board.piece_on(mv.get_dest());
                         let is_promotion = mv.get_promotion().is_some();
-                        let is_en_passant = board.piece_on(mv.get_source()) == Some(Piece::Pawn) && board.en_passant() == Some(mv.get_dest());
-                        if dest_piece.is_some() || is_promotion || is_en_passant {
+                        if dest_piece.is_some() || is_promotion || is_en_passant(board, mv) {
                             if Some(mv) == self.hash_move {
                                 continue;
                             }
@@ -514,11 +396,10 @@ impl MovePicker {
                 MovePickerStage::Killer1 => {
                     self.stage = MovePickerStage::Killer2;
                     if let Some(k1) = self.killer_1 {
-                        let is_ep = board.piece_on(k1.get_source()) == Some(Piece::Pawn) && board.en_passant() == Some(k1.get_dest());
                         if Some(k1) != self.hash_move 
                             && board.piece_on(k1.get_dest()).is_none() 
                             && k1.get_promotion().is_none() 
-                            && !is_ep
+                            && !is_en_passant(board, k1)
                             && board.legal(k1) 
                         {
                             return Some(k1);
@@ -529,12 +410,11 @@ impl MovePicker {
                 MovePickerStage::Killer2 => {
                     self.stage = MovePickerStage::CounterMove;
                     if let Some(k2) = self.killer_2 {
-                        let is_ep = board.piece_on(k2.get_source()) == Some(Piece::Pawn) && board.en_passant() == Some(k2.get_dest());
                         if Some(k2) != self.hash_move 
                             && Some(k2) != self.killer_1 
                             && board.piece_on(k2.get_dest()).is_none() 
                             && k2.get_promotion().is_none() 
-                            && !is_ep
+                            && !is_en_passant(board, k2)
                             && board.legal(k2) 
                         {
                             return Some(k2);
@@ -545,13 +425,12 @@ impl MovePicker {
                 MovePickerStage::CounterMove => {
                     self.stage = MovePickerStage::GenerateQuiets;
                     if let Some(cm) = self.counter_move {
-                        let is_ep = board.piece_on(cm.get_source()) == Some(Piece::Pawn) && board.en_passant() == Some(cm.get_dest());
                         if Some(cm) != self.hash_move 
                             && Some(cm) != self.killer_1 
                             && Some(cm) != self.killer_2 
                             && board.piece_on(cm.get_dest()).is_none() 
                             && cm.get_promotion().is_none() 
-                            && !is_ep
+                            && !is_en_passant(board, cm)
                             && board.legal(cm) 
                         {
                             return Some(cm);
@@ -573,8 +452,7 @@ impl MovePicker {
                     let fmh_sub = prev_2_info.map(|(p, t)| &fmh[p][t]);
 
                     for mv in MoveGen::new_legal(board) {
-                        let is_ep = board.piece_on(mv.get_source()) == Some(Piece::Pawn) && board.en_passant() == Some(mv.get_dest());
-                        if board.piece_on(mv.get_dest()).is_some() || mv.get_promotion().is_some() || is_ep {
+                        if board.piece_on(mv.get_dest()).is_some() || mv.get_promotion().is_some() || is_en_passant(board, mv) {
                             continue;
                         }
                         if Some(mv) == self.hash_move 
@@ -640,4 +518,114 @@ pub fn continuation_bonus(depth: usize) -> i32 {
     let d = depth as i32;
     (crate::engine::constants::CONTHIST_BONUS_S * d * d + crate::engine::constants::CONTHIST_BONUS_C * d)
         .min(crate::engine::constants::CONTHIST_MAX_BONUS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::str::FromStr;
+
+    #[test]
+    fn see_capture_basic_exchanges_and_thresholds() {
+        // White pawn d4 captures undefended knight e5 (+320)
+        let board = Board::from_str("4k3/8/8/4n3/3P4/8/8/4K3 w - - 0 1").unwrap();
+        let mv = ChessMove::new(Square::D4, Square::E5, None);
+        assert!(see_capture(&board, mv, 0));
+        assert!(see_capture(&board, mv, 320));
+        assert!(!see_capture(&board, mv, 321));
+
+        // White rook e1 captures knight e5 defended by black pawn d6 (320 - 500 = -180)
+        let board = Board::from_str("4k3/8/3p4/4n3/8/8/8/4R2K w - - 0 1").unwrap();
+        let mv = ChessMove::new(Square::E1, Square::E5, None);
+        assert!(!see_capture(&board, mv, 0));
+        assert!(!see_capture(&board, mv, -100));
+        assert!(see_capture(&board, mv, -180));
+        assert!(!see_capture(&board, mv, -179));
+
+        // Equal knight capture: Nxe5 dxe5 (320 - 320 = 0)
+        let board = Board::from_str("4k3/8/3p4/4n3/8/5N2/8/4K3 w - - 0 1").unwrap();
+        let mv = ChessMove::new(Square::F3, Square::E5, None);
+        assert!(see_capture(&board, mv, 0));
+        assert!(!see_capture(&board, mv, 1));
+    }
+
+    #[test]
+    fn see_capture_xray_batteries_and_king() {
+        // Diagonal X-ray: White B(c4) + Q(b3) vs Black B(g8) + R(e8) on e6 (pawn on e6)
+        // Wait: e6 is attacked by Bg8, Re8 (defenders), White Bc4, Qb3 (attackers).
+        // Capture sequence on e6: Bxe6 (+100), Rxe6 (-330), Qxe6 (+500), Bxe6 (-900) => wait, Qxe6 loses Q to Bg8 -> stops after Rxe6?
+        // Actually: +100 (Bxe6), -330 (Rxe6) = -230, +500 (Qxe6) = +270, -900 (Bxe6) = -630 -> White shouldn't recapture with Q, so SEE = 100 - 330 = -230.
+        let board = Board::from_str("4r1b1/8/4p3/8/2B5/1Q6/8/4K2k w - - 0 1").unwrap();
+        let mv = ChessMove::new(Square::C4, Square::E6, None);
+        assert!(!see_capture(&board, mv, 0));
+        assert!(see_capture(&board, mv, -230));
+        assert!(!see_capture(&board, mv, -229));
+
+        // Orthogonal X-ray battery: White R(e2) + R(e1) vs Black R(e8) on e5 knight (+320 - 500 + 500 = +320)
+        let board = Board::from_str("4r1k1/8/8/4n3/8/8/4R3/4R2K w - - 0 1").unwrap();
+        let mv = ChessMove::new(Square::E2, Square::E5, None);
+        assert!(see_capture(&board, mv, 320));
+        assert!(!see_capture(&board, mv, 321));
+
+        // King defending / capturing: White Q(d4) takes defended pawn vs undefended pawn
+        let board = Board::from_str("4k3/4p3/8/4Q3/8/8/8/4K3 w - - 0 1").unwrap();
+        let mv = ChessMove::new(Square::E5, Square::E7, None);
+        assert!(!see_capture(&board, mv, 0)); // Kxe7 wins Q (100 - 900 = -800)
+        assert!(see_capture(&board, mv, -800));
+    }
+
+    #[test]
+    fn see_capture_xray_behind_attacker_and_promotions() {
+        // Pawn on d4 blocks White Bishop on c3 attacking e5 pawn; d4xe5 uncovers c3 Bishop!
+        // d4xe5 (+100); if Nf7xe5 (-100 = 0), Bc3xe5 (+320 = +320), so Black can't recapture -> SEE = +100.
+        let board = Board::from_str("4k3/5n2/8/4p3/3P4/2B5/8/4K3 w - - 0 1").unwrap();
+        let mv = ChessMove::new(Square::D4, Square::E5, None);
+        assert!(see_capture(&board, mv, 100));
+        assert!(!see_capture(&board, mv, 101));
+
+        // Rook e4 blocks White Rook e1 attacking e5 knight; Re4xe5 (+320), Nf7xe5 (-500 = -180), Re1xe5 (+320 = +140).
+        let board = Board::from_str("4k3/5n2/8/4n3/4R3/8/8/4R1K1 w - - 0 1").unwrap();
+        let mv = ChessMove::new(Square::E4, Square::E5, None);
+        assert!(see_capture(&board, mv, 140));
+        assert!(!see_capture(&board, mv, 141));
+
+        // Quiet promotion (e7-e8=Q)
+        let board = Board::from_str("6k1/4P3/8/8/8/8/8/4K3 w - - 0 1").unwrap();
+        let mv = ChessMove::new(Square::E7, Square::E8, Some(Piece::Queen));
+        assert!(see_capture(&board, mv, 800));
+        assert!(!see_capture(&board, mv, 801));
+
+        // Capture promotion: e7xd8=Q defended by black rook a8 -> +320? (Wait: Qd8 is 900, pawn is 100, Ra8 recaptures)
+        let board = Board::from_str("r2n2k1/4P3/8/8/8/8/8/4K3 w - - 0 1").unwrap();
+        let mv = ChessMove::new(Square::E7, Square::D8, Some(Piece::Queen));
+        assert!(see_capture(&board, mv, 220));
+        assert!(!see_capture(&board, mv, 221));
+
+        // King on d4 blocks White Rook on d1 attacking d6 pawn; Kxd6? No, White K on d4 takes d5 pawn with R on d1 behind and Black Re8 defending:
+        // Kxd5 (+100), Rxd5 (-0 -> wait King trophy=0 in PIECE_VALUES, so 100 - 0 = 100 >= 0, wait: King has trophy 0 so test King defending instead)
+        // White Bishop on c3 takes d4 knight defended ONLY by Black King on e5 (+320 - 330 = -10)
+        let board = Board::from_str("8/8/8/4k3/3n4/2B5/8/4K3 w - - 0 1").unwrap();
+        let mv = ChessMove::new(Square::C3, Square::D4, None);
+        assert!(see_capture(&board, mv, -10));
+        assert!(!see_capture(&board, mv, -9));
+    }
+
+    #[test]
+    fn en_passant_see_mvv_lva_and_movepicker() {
+        // White pawn d5 captures e5 pawn en passant on e6; White Rook e1 X-rays through e5,
+        // defending e6 against Black Rook e8 -> SEE = +100 - 100 + 500 = +500? Wait:
+        // d5xe6 (+100), Re8xe6 (-100 = 0), Re1xe6 (+500 = +500), so Black can't recapture -> SEE = +100.
+        let board = Board::from_str("4r1k1/8/8/3Pp3/8/8/8/4R1K1 w - e6 0 1").unwrap();
+        let ep_mv = ChessMove::new(Square::D5, Square::E6, None);
+        assert!(see_capture(&board, ep_mv, 100));
+        assert!(!see_capture(&board, ep_mv, 101));
+        assert_eq!(mvv_lva_score(&board, ep_mv), 900);
+
+        // MovePicker must yield en passant in GoodCaptures before quiet moves
+        let worker = Worker::new(1);
+        let mut picker = MovePicker::new(&board, None, 1, None, None, &worker);
+        let first = picker.next(&board, &worker).unwrap();
+        assert_eq!(picker.stage, MovePickerStage::GoodCaptures);
+        assert_eq!(first, ep_mv);
+    }
 }
